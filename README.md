@@ -1,3 +1,12 @@
+> **个人修补分支 · Desktop Lyrics 1.13.0**
+>
+> 本仓库基于上游 [`cqjjjzr/MusicBee-DesktopLyrics`](https://github.com/cqjjjzr/MusicBee-DesktopLyrics)（commit `01f9780`），额外包含：
+> - 歌词窗口被其他窗口遮挡后自动夺回最上层；
+> - 单句歌词停留过久自动淡出（可调，0 为关闭）；
+> - 勾选设置中的 **Hide lyrics when paused or stopped** 后，暂停或停止播放会自动隐藏歌词，恢复播放时重新显示。
+>
+> 中文说明、1.13.0 安装/回滚脚本、补丁、预编译 DLL 与验证记录见 [`patched/README.md`](patched/README.md)；测试源码与运行方法见 [`tests/README.md`](tests/README.md)。以下为上游原始 README。
+
 # Desktop Lyrics
 Show the lyrics on your desktop from MusicBee!
 

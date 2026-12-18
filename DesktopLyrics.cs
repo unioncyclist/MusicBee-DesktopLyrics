@@ -60,16 +60,29 @@ namespace MusicBeePlugin
         public bool Configure(IntPtr panelHandle)
         {
             var settingsForm = new FrmSettings(_settings);
-            settingsForm.SettingsChanged += (sender, settings) => _frmLyrics.UpdateFromSettings(settings);
+            settingsForm.SettingsChanged += (sender, settings) => ApplySettings(settings);
             settingsForm.ShowDialog();
             SaveSettings(_settings);
             LyricParser.PreserveSlash = _settings.PreserveSlash;
             _lyricsCtrl.NextLineWhenNoTranslation = _settings.NextLineWhenNoTranslation;
-            _frmLyrics?.Invoke(new Action(() =>
+            var frm = _frmLyrics;
+            if (frm != null && !frm.IsDisposed)
             {
-                _frmLyrics.UpdateFromSettings(_settings);
-            }));
+                frm.Invoke(new Action(() => ApplySettings(_settings)));
+            }
             return true;
+        }
+
+        /// <summary>
+        /// 设置面板里的任何更改都会走这里。除了重绘歌词，还要立刻重新应用播放状态：
+        /// 否则在暂停/停止时勾选或取消 "Hide lyrics..."，要等到下一次播放状态变化才生效。
+        /// </summary>
+        private void ApplySettings(SettingsObj settings)
+        {
+            var frm = _frmLyrics;
+            if (frm == null || frm.IsDisposed) return;
+            frm.UpdateFromSettings(settings);
+            UpdatePlayState(_mbApiInterface.Player_GetPlayState());
         }
 
         private void SaveSettings(SettingsObj settings)
@@ -167,17 +180,37 @@ namespace MusicBeePlugin
         // Change form according to play state
         private void UpdatePlayState(PlayState state)
         {
-            if (!_settings.AutoHide) return;
-            if (_frmLyrics == null) return;
-            switch (state)
+            var settings = _settings;
+            var frm = _frmLyrics;
+            if (settings == null || frm == null || frm.IsDisposed) return;
+
+            // "Hide lyrics when paused or stopped" 开关统一控制暂停与停止两种状态。
+            // 关闭开关时，即使从暂停/停止恢复设置，也要把歌词重新显示出来。
+            var hide = settings.AutoHide && (state == PlayState.Paused || state == PlayState.Stopped);
+            var show = !settings.AutoHide || state == PlayState.Playing;
+            if (!hide && !show) return; // Loading / Undefined：状态未定，保持现状
+
+            // 播放状态通知不一定在 UI 线程上；窗口可见性必须回到创建它的线程修改。
+            if (frm.InvokeRequired)
             {
-                case PlayState.Stopped:
-                    _frmLyrics.Visible = false;
-                    break;
-                case PlayState.Playing:
-                    _frmLyrics.Visible = true;
-                    break;
+                try
+                {
+                    frm.BeginInvoke(new Action(() => SetLyricsVisible(frm, show)));
+                }
+                catch (InvalidOperationException)
+                {
+                    // 窗口在这期间已被销毁/隐藏（例如菜单关闭了 Desktop Lyrics），ObjectDisposedException 也归此类。
+                }
+                return;
             }
+
+            SetLyricsVisible(frm, show);
+        }
+
+        private static void SetLyricsVisible(FrmLyrics frm, bool visible)
+        {
+            if (frm == null || frm.IsDisposed || frm.Disposing) return;
+            if (frm.Visible != visible) frm.Visible = visible;
         }
 
         private void StartupMenuItem()
@@ -224,6 +257,8 @@ namespace MusicBeePlugin
                 {
                     _mbApiInterface.MB_Trace(e.ToString());
                 }
+                // 启动/通过菜单重新打开歌词时也按开关同步：AutoHide 开启且当前暂停/停止时不应先把歌词晾出来。
+                UpdatePlayState(_mbApiInterface.Player_GetPlayState());
             }));
         }
 
@@ -242,6 +277,13 @@ namespace MusicBeePlugin
         }
 
         private string _line1, _line2;
+
+        // 自动淡出用的状态：记录"当前这句是从歌曲哪个位置开始显示的"。
+        // 按播放进度计时而不是墙钟，暂停、拖动进度都不会误判。
+        private double _lineStartMs;
+        private double _lineEntryTimeMs = double.NaN;
+        private bool _autoCleared;
+
         private void UpdateLyrics(bool force = false)
         {
             lock (_lock)
@@ -251,16 +293,67 @@ namespace MusicBeePlugin
                 if (entry == null && _line1 != "")
                 {
                     _line1 = "";
+                    _line2 = null;
+                    ResetAutoClear();
                     _frmLyrics.Clear();
                     return;
                 }
 
                 if (entry == null) return;
-                if (!force && entry.LyricLine1 == _line1 && entry.LyricLine2 == _line2) return;
-                _frmLyrics.BeginInvoke(new Action<string, string>((line1, line2) => _frmLyrics.UpdateLyrics(line1, line2)), entry.LyricLine1, entry.LyricLine2);
+
+                var position = _mbApiInterface.Player_GetPosition();   // ms
+                var autoClearMs = _settings.AutoClearSeconds > 0 ? _settings.AutoClearSeconds * 1000.0 : 0.0;
+
+                // "还是同一句"：文本相同而且时间戳相同。同一句歌词重复出现时时间戳不同，按新的一句处理。
+                var sameLine = !force
+                               && entry.LyricLine1 == _line1
+                               && entry.LyricLine2 == _line2
+                               && !double.IsNaN(_lineEntryTimeMs)
+                               && Math.Abs(entry.TimeMs - _lineEntryTimeMs) < 0.5;
+
+                if (sameLine)
+                {
+                    if (autoClearMs <= 0) return;
+
+                    if (position + 500 < _lineStartMs)
+                    {
+                        // 用户往回拖了：这一句重新出场
+                        _lineStartMs = position;
+                        _autoCleared = false;
+                        ShowLine(entry);
+                        return;
+                    }
+
+                    if (!_autoCleared && position - _lineStartMs > autoClearMs)
+                    {
+                        _autoCleared = true;
+                        var frmToFade = _frmLyrics;
+                        if (frmToFade != null) frmToFade.BeginInvoke(new Action(frmToFade.FadeOutLine));
+                    }
+                    return;
+                }
+
+                _lineStartMs = position;
+                _lineEntryTimeMs = entry.TimeMs;
+                _autoCleared = false;
+                ShowLine(entry);
                 _line1 = entry.LyricLine1;
                 _line2 = entry.LyricLine2;
             }
+        }
+
+        private void ShowLine(LyricsController.LyricView entry)
+        {
+            var frm = _frmLyrics;
+            if (frm == null) return;
+            frm.BeginInvoke(new Action<string, string>(frm.UpdateLyrics), entry.LyricLine1, entry.LyricLine2);
+        }
+
+        private void ResetAutoClear()
+        {
+            _lineStartMs = 0;
+            _lineEntryTimeMs = double.NaN;
+            _autoCleared = false;
         }
 
         public string[] GetProviders() { return null; }

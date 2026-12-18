@@ -44,6 +44,94 @@ namespace MusicBeePlugin
             {
                 // ignored
             }
+
+            BuildAutoClearRow();
+        }
+
+        private NumericUpDown numAutoClear;
+
+        /// <summary>
+        /// 运行时追加"这一句显示超过 N 秒就淡出"的设置行（0 = 关闭）。
+        /// 必须加进 tableLayout 里（而不是直接挂到窗体上）：窗体所有控件都在那张布局表里，
+        /// 直接挂窗体会被布局表盖住，而且不会跟随 DPI 缩放。
+        /// </summary>
+        private void BuildAutoClearRow()
+        {
+            if (numAutoClear != null) return;
+
+            var row = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = new Padding(5, 4, 5, 0)
+            };
+
+            var label = new Label
+            {
+                Text = "Fade out a line after",
+                AutoSize = true,
+                Margin = new Padding(0, 6, 6, 0)
+            };
+
+            numAutoClear = new NumericUpDown
+            {
+                Minimum = 0,
+                Maximum = 3600,
+                Width = 64,
+                Margin = new Padding(0, 3, 6, 0),
+                Value = Math.Max(0, Math.Min(3600, _settings.AutoClearSeconds))
+            };
+            numAutoClear.ValueChanged += (o, e) =>
+            {
+                _settings.AutoClearSeconds = (int) numAutoClear.Value;
+                SettingsChanged?.Invoke(this, _settings);
+            };
+
+            var suffix = new Label
+            {
+                Text = "seconds  (0 = never)",
+                AutoSize = true,
+                Margin = new Padding(0, 6, 0, 0)
+            };
+
+            row.Controls.Add(label);
+            row.Controls.Add(numAutoClear);
+            row.Controls.Add(suffix);
+
+            // 这张布局表在 Designer 里是 InitializeComponent 的局部变量，只能运行时找出来
+            var table = FindTableLayout(this);
+            if (table != null)
+            {
+                table.RowCount += 1;
+                table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+                table.Controls.Add(row, 0, table.RowCount - 1);
+                table.SetColumnSpan(row, 2);
+
+                // 窗体是固定大小，多出来的一行需要额外高度
+                table.PerformLayout();
+                var preferred = table.PreferredSize;
+                if (preferred.Height > ClientSize.Height)
+                    ClientSize = new Size(Math.Max(ClientSize.Width, preferred.Width), preferred.Height);
+            }
+            else
+            {
+                Controls.Add(row);
+                row.BringToFront();
+            }
+        }
+
+        private static TableLayoutPanel FindTableLayout(Control parent)
+        {
+            foreach (Control child in parent.Controls)
+            {
+                var table = child as TableLayoutPanel;
+                if (table != null) return table;
+                var nested = FindTableLayout(child);
+                if (nested != null) return nested;
+            }
+            return null;
         }
 
         private void btnFont_Click(object sender, EventArgs e)
@@ -126,6 +214,7 @@ namespace MusicBeePlugin
             _settings.PreserveSlash = checkBoxPreserveSlash.Checked;
             _settings.AutoHide = checkBoxAutoHide.Checked;
             _settings.HideWhenUnavailable = checkBoxHideWhenUnavailable.Checked;
+            if (numAutoClear != null) _settings.AutoClearSeconds = (int) numAutoClear.Value;
         }
     }
 
@@ -138,10 +227,16 @@ namespace MusicBeePlugin
         public int AlignmentType;
         public int BackgroundOpacity;
         public bool PreserveSlash;
+        /// <summary>勾选后，暂停或停止播放时隐藏桌面歌词，恢复播放时重新显示。</summary>
         public bool AutoHide;
         public bool NextLineWhenNoTranslation;
         public bool HideOnStartup;
         public bool HideWhenUnavailable;
+        /// <summary>
+        /// 当前这一句显示超过这么多秒（按播放进度计）就自动淡出；0 = 关闭。
+        /// 字段初始值即默认值：老配置文件里没有这个键时，反序列化会保留 10。
+        /// </summary>
+        public int AutoClearSeconds = 10;
         public int PosY = -1;
         public int PosX = -1;
         [JsonConverter(typeof(FontConverter))]

@@ -1,0 +1,140 @@
+diff --git a/DesktopLyrics.cs b/DesktopLyrics.cs
+index 18bc9f4..5e8047b 100644
+--- a/DesktopLyrics.cs
++++ b/DesktopLyrics.cs
+@@ -60,18 +60,31 @@ namespace MusicBeePlugin
+         public bool Configure(IntPtr panelHandle)
+         {
+             var settingsForm = new FrmSettings(_settings);
+-            settingsForm.SettingsChanged += (sender, settings) => _frmLyrics.UpdateFromSettings(settings);
++            settingsForm.SettingsChanged += (sender, settings) => ApplySettings(settings);
+             settingsForm.ShowDialog();
+             SaveSettings(_settings);
+             LyricParser.PreserveSlash = _settings.PreserveSlash;
+             _lyricsCtrl.NextLineWhenNoTranslation = _settings.NextLineWhenNoTranslation;
+-            _frmLyrics?.Invoke(new Action(() =>
++            var frm = _frmLyrics;
++            if (frm != null && !frm.IsDisposed)
+             {
+-                _frmLyrics.UpdateFromSettings(_settings);
+-            }));
++                frm.Invoke(new Action(() => ApplySettings(_settings)));
++            }
+             return true;
+         }
+ 
++        /// <summary>
++        /// 设置面板里的任何更改都会走这里。除了重绘歌词，还要立刻重新应用播放状态：
++        /// 否则在暂停/停止时勾选或取消 "Hide lyrics..."，要等到下一次播放状态变化才生效。
++        /// </summary>
++        private void ApplySettings(SettingsObj settings)
++        {
++            var frm = _frmLyrics;
++            if (frm == null || frm.IsDisposed) return;
++            frm.UpdateFromSettings(settings);
++            UpdatePlayState(_mbApiInterface.Player_GetPlayState());
++        }
++
+         private void SaveSettings(SettingsObj settings)
+         {
+             File.WriteAllText(SettingsPath, JsonConvert.SerializeObject(settings));
+@@ -167,17 +180,37 @@ namespace MusicBeePlugin
+         // Change form according to play state
+         private void UpdatePlayState(PlayState state)
+         {
+-            if (!_settings.AutoHide) return;
+-            if (_frmLyrics == null) return;
+-            switch (state)
++            var settings = _settings;
++            var frm = _frmLyrics;
++            if (settings == null || frm == null || frm.IsDisposed) return;
++
++            // "Hide lyrics when paused or stopped" 开关统一控制暂停与停止两种状态。
++            // 关闭开关时，即使从暂停/停止恢复设置，也要把歌词重新显示出来。
++            var hide = settings.AutoHide && (state == PlayState.Paused || state == PlayState.Stopped);
++            var show = !settings.AutoHide || state == PlayState.Playing;
++            if (!hide && !show) return; // Loading / Undefined：状态未定，保持现状
++
++            // 播放状态通知不一定在 UI 线程上；窗口可见性必须回到创建它的线程修改。
++            if (frm.InvokeRequired)
+             {
+-                case PlayState.Stopped:
+-                    _frmLyrics.Visible = false;
+-                    break;
+-                case PlayState.Playing:
+-                    _frmLyrics.Visible = true;
+-                    break;
++                try
++                {
++                    frm.BeginInvoke(new Action(() => SetLyricsVisible(frm, show)));
++                }
++                catch (InvalidOperationException)
++                {
++                    // 窗口在这期间已被销毁/隐藏（例如菜单关闭了 Desktop Lyrics），ObjectDisposedException 也归此类。
++                }
++                return;
+             }
++
++            SetLyricsVisible(frm, show);
++        }
++
++        private static void SetLyricsVisible(FrmLyrics frm, bool visible)
++        {
++            if (frm == null || frm.IsDisposed || frm.Disposing) return;
++            if (frm.Visible != visible) frm.Visible = visible;
+         }
+ 
+         private void StartupMenuItem()
+@@ -224,6 +257,8 @@ namespace MusicBeePlugin
+                 {
+                     _mbApiInterface.MB_Trace(e.ToString());
+                 }
++                // 启动/通过菜单重新打开歌词时也按开关同步：AutoHide 开启且当前暂停/停止时不应先把歌词晾出来。
++                UpdatePlayState(_mbApiInterface.Player_GetPlayState());
+             }));
+         }
+ 
+@@ -323,4 +358,4 @@ namespace MusicBeePlugin
+ 
+         public string[] GetProviders() { return null; }
+    }
+-}
+\ No newline at end of file
++}
+diff --git a/FrmSettings.Designer.cs b/FrmSettings.Designer.cs
+index 06b4acb..01a5fef 100644
+--- a/FrmSettings.Designer.cs
++++ b/FrmSettings.Designer.cs
+@@ -236,7 +236,7 @@ namespace MusicBeePlugin
+             this.checkBoxAutoHide.Name = "checkBoxAutoHide";
+             this.checkBoxAutoHide.Size = new System.Drawing.Size(250, 22);
+             this.checkBoxAutoHide.TabIndex = 9;
+-            this.checkBoxAutoHide.Text = "Hide lyrics when stopped";
++            this.checkBoxAutoHide.Text = "Hide lyrics when paused or stopped";
+             this.checkBoxAutoHide.UseVisualStyleBackColor = true;
+             this.checkBoxAutoHide.CheckedChanged += new System.EventHandler(this.checkBoxAutoHide_CheckedChanged);
+             // 
+diff --git a/FrmSettings.cs b/FrmSettings.cs
+index aacd43a..5367926 100644
+--- a/FrmSettings.cs
++++ b/FrmSettings.cs
+@@ -227,6 +227,7 @@ namespace MusicBeePlugin
+         public int AlignmentType;
+         public int BackgroundOpacity;
+         public bool PreserveSlash;
++        /// <summary>勾选后，暂停或停止播放时隐藏桌面歌词，恢复播放时重新显示。</summary>
+         public bool AutoHide;
+         public bool NextLineWhenNoTranslation;
+         public bool HideOnStartup;
+diff --git a/Properties/AssemblyInfo.cs b/Properties/AssemblyInfo.cs
+index 73a52a2..3e894ca 100644
+--- a/Properties/AssemblyInfo.cs
++++ b/Properties/AssemblyInfo.cs
+@@ -32,5 +32,5 @@ using System.Runtime.InteropServices;
+ // You can specify all the values or you can default the Build and Revision Numbers 
+ // by using the '*' as shown below:
+ // [assembly: AssemblyVersion("1.0.*")]
+-[assembly: AssemblyVersion("1.12.0.0")]
+-[assembly: AssemblyFileVersion("1.12.0.0")]
++[assembly: AssemblyVersion("1.13.0.0")]
++[assembly: AssemblyFileVersion("1.13.0.0")]

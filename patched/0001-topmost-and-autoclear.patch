@@ -1,0 +1,950 @@
+diff --git a/DesktopLyrics.cs b/DesktopLyrics.cs
+index 8688966..5e8047b 100644
+--- a/DesktopLyrics.cs
++++ b/DesktopLyrics.cs
+@@ -60,18 +60,31 @@ namespace MusicBeePlugin
+         public bool Configure(IntPtr panelHandle)
+         {
+             var settingsForm = new FrmSettings(_settings);
+-            settingsForm.SettingsChanged += (sender, settings) => _frmLyrics.UpdateFromSettings(settings);
++            settingsForm.SettingsChanged += (sender, settings) => ApplySettings(settings);
+             settingsForm.ShowDialog();
+             SaveSettings(_settings);
+             LyricParser.PreserveSlash = _settings.PreserveSlash;
+             _lyricsCtrl.NextLineWhenNoTranslation = _settings.NextLineWhenNoTranslation;
+-            _frmLyrics?.Invoke(new Action(() =>
++            var frm = _frmLyrics;
++            if (frm != null && !frm.IsDisposed)
+             {
+-                _frmLyrics.UpdateFromSettings(_settings);
+-            }));
++                frm.Invoke(new Action(() => ApplySettings(_settings)));
++            }
+             return true;
+         }
+ 
++        /// <summary>
++        /// 设置面板里的任何更改都会走这里。除了重绘歌词，还要立刻重新应用播放状态：
++        /// 否则在暂停/停止时勾选或取消 "Hide lyrics..."，要等到下一次播放状态变化才生效。
++        /// </summary>
++        private void ApplySettings(SettingsObj settings)
++        {
++            var frm = _frmLyrics;
++            if (frm == null || frm.IsDisposed) return;
++            frm.UpdateFromSettings(settings);
++            UpdatePlayState(_mbApiInterface.Player_GetPlayState());
++        }
++
+         private void SaveSettings(SettingsObj settings)
+         {
+             File.WriteAllText(SettingsPath, JsonConvert.SerializeObject(settings));
+@@ -167,17 +180,37 @@ namespace MusicBeePlugin
+         // Change form according to play state
+         private void UpdatePlayState(PlayState state)
+         {
+-            if (!_settings.AutoHide) return;
+-            if (_frmLyrics == null) return;
+-            switch (state)
++            var settings = _settings;
++            var frm = _frmLyrics;
++            if (settings == null || frm == null || frm.IsDisposed) return;
++
++            // "Hide lyrics when paused or stopped" 开关统一控制暂停与停止两种状态。
++            // 关闭开关时，即使从暂停/停止恢复设置，也要把歌词重新显示出来。
++            var hide = settings.AutoHide && (state == PlayState.Paused || state == PlayState.Stopped);
++            var show = !settings.AutoHide || state == PlayState.Playing;
++            if (!hide && !show) return; // Loading / Undefined：状态未定，保持现状
++
++            // 播放状态通知不一定在 UI 线程上；窗口可见性必须回到创建它的线程修改。
++            if (frm.InvokeRequired)
+             {
+-                case PlayState.Stopped:
+-                    _frmLyrics.Visible = false;
+-                    break;
+-                case PlayState.Playing:
+-                    _frmLyrics.Visible = true;
+-                    break;
++                try
++                {
++                    frm.BeginInvoke(new Action(() => SetLyricsVisible(frm, show)));
++                }
++                catch (InvalidOperationException)
++                {
++                    // 窗口在这期间已被销毁/隐藏（例如菜单关闭了 Desktop Lyrics），ObjectDisposedException 也归此类。
++                }
++                return;
+             }
++
++            SetLyricsVisible(frm, show);
++        }
++
++        private static void SetLyricsVisible(FrmLyrics frm, bool visible)
++        {
++            if (frm == null || frm.IsDisposed || frm.Disposing) return;
++            if (frm.Visible != visible) frm.Visible = visible;
+         }
+ 
+         private void StartupMenuItem()
+@@ -224,6 +257,8 @@ namespace MusicBeePlugin
+                 {
+                     _mbApiInterface.MB_Trace(e.ToString());
+                 }
++                // 启动/通过菜单重新打开歌词时也按开关同步：AutoHide 开启且当前暂停/停止时不应先把歌词晾出来。
++                UpdatePlayState(_mbApiInterface.Player_GetPlayState());
+             }));
+         }
+ 
+@@ -242,6 +277,13 @@ namespace MusicBeePlugin
+         }
+ 
+         private string _line1, _line2;
++
++        // 自动淡出用的状态：记录"当前这句是从歌曲哪个位置开始显示的"。
++        // 按播放进度计时而不是墙钟，暂停、拖动进度都不会误判。
++        private double _lineStartMs;
++        private double _lineEntryTimeMs = double.NaN;
++        private bool _autoCleared;
++
+         private void UpdateLyrics(bool force = false)
+         {
+             lock (_lock)
+@@ -251,18 +293,69 @@ namespace MusicBeePlugin
+                 if (entry == null && _line1 != "")
+                 {
+                     _line1 = "";
++                    _line2 = null;
++                    ResetAutoClear();
+                     _frmLyrics.Clear();
+                     return;
+                 }
+ 
+                 if (entry == null) return;
+-                if (!force && entry.LyricLine1 == _line1 && entry.LyricLine2 == _line2) return;
+-                _frmLyrics.BeginInvoke(new Action<string, string>((line1, line2) => _frmLyrics.UpdateLyrics(line1, line2)), entry.LyricLine1, entry.LyricLine2);
++
++                var position = _mbApiInterface.Player_GetPosition();   // ms
++                var autoClearMs = _settings.AutoClearSeconds > 0 ? _settings.AutoClearSeconds * 1000.0 : 0.0;
++
++                // "还是同一句"：文本相同而且时间戳相同。同一句歌词重复出现时时间戳不同，按新的一句处理。
++                var sameLine = !force
++                               && entry.LyricLine1 == _line1
++                               && entry.LyricLine2 == _line2
++                               && !double.IsNaN(_lineEntryTimeMs)
++                               && Math.Abs(entry.TimeMs - _lineEntryTimeMs) < 0.5;
++
++                if (sameLine)
++                {
++                    if (autoClearMs <= 0) return;
++
++                    if (position + 500 < _lineStartMs)
++                    {
++                        // 用户往回拖了：这一句重新出场
++                        _lineStartMs = position;
++                        _autoCleared = false;
++                        ShowLine(entry);
++                        return;
++                    }
++
++                    if (!_autoCleared && position - _lineStartMs > autoClearMs)
++                    {
++                        _autoCleared = true;
++                        var frmToFade = _frmLyrics;
++                        if (frmToFade != null) frmToFade.BeginInvoke(new Action(frmToFade.FadeOutLine));
++                    }
++                    return;
++                }
++
++                _lineStartMs = position;
++                _lineEntryTimeMs = entry.TimeMs;
++                _autoCleared = false;
++                ShowLine(entry);
+                 _line1 = entry.LyricLine1;
+                 _line2 = entry.LyricLine2;
+             }
+         }
+ 
++        private void ShowLine(LyricsController.LyricView entry)
++        {
++            var frm = _frmLyrics;
++            if (frm == null) return;
++            frm.BeginInvoke(new Action<string, string>(frm.UpdateLyrics), entry.LyricLine1, entry.LyricLine2);
++        }
++
++        private void ResetAutoClear()
++        {
++            _lineStartMs = 0;
++            _lineEntryTimeMs = double.NaN;
++            _autoCleared = false;
++        }
++
+         public string[] GetProviders() { return null; }
+    }
+-}
+\ No newline at end of file
++}
+diff --git a/DesktopLyrics.csproj b/DesktopLyrics.csproj
+index cd730c1..a026b1f 100644
+--- a/DesktopLyrics.csproj
++++ b/DesktopLyrics.csproj
+@@ -1,192 +1,62 @@
+-﻿<?xml version="1.0" encoding="utf-8"?>
+-<Project ToolsVersion="12.0" DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
++<Project Sdk="Microsoft.NET.Sdk">
++
++  <!--
++    Migrated from the upstream legacy (ToolsVersion 12) project file so the
++    plugin can be built with `dotnet build` on a machine that has no Visual
++    Studio.
++
++    Why: upstream was a half-done PackageReference migration - it kept
++    <Reference HintPath="packages/..."> items next to <PackageReference>, and
++    nothing ever writes packages/ under PackageReference restore. Its Release-only
++    AfterBuild target also used the `Zip` task from MSBuildTasks, which is never
++    imported anywhere. A legacy project additionally cannot consume
++    PackageReference under plain MSBuild. SDK-style fixes all of it and keeps
++    Fody/Costura weaving working (Costura embeds the two runtime dependencies so
++    MusicBee only ever sees one DLL).
++
++    Behaviour is unchanged: same assembly name, same root namespace, same
++    embedded resources, AnyCPU (MusicBee.exe is x86 and loads MSIL plugins).
++  -->
++
+   <PropertyGroup>
+-    <Configuration Condition=" '$(Configuration)' == '' ">Debug</Configuration>
+-    <Platform Condition=" '$(Platform)' == '' ">AnyCPU</Platform>
+-    <ProductVersion>9.0.30729</ProductVersion>
+-    <SchemaVersion>2.0</SchemaVersion>
+-    <ProjectGuid>{F5D46BA1-6F21-40EF-9695-46105CCACD08}</ProjectGuid>
++    <TargetFramework>net472</TargetFramework>
+     <OutputType>Library</OutputType>
+-    <AppDesignerFolder>Properties</AppDesignerFolder>
+     <RootNamespace>MusicBeePlugin</RootNamespace>
+     <AssemblyName>mb_DesktopLyrics</AssemblyName>
+-    <TargetFrameworkVersion>v4.7.2</TargetFrameworkVersion>
+-    <FileAlignment>512</FileAlignment>
+-    <FileUpgradeFlags>
+-    </FileUpgradeFlags>
+-    <OldToolsVersion>3.5</OldToolsVersion>
+-    <UpgradeBackupLocation />
+-    <IsWebBootstrapper>false</IsWebBootstrapper>
+-    <PublishUrl>publish\</PublishUrl>
+-    <Install>true</Install>
+-    <InstallFrom>Disk</InstallFrom>
+-    <UpdateEnabled>false</UpdateEnabled>
+-    <UpdateMode>Foreground</UpdateMode>
+-    <UpdateInterval>7</UpdateInterval>
+-    <UpdateIntervalUnits>Days</UpdateIntervalUnits>
+-    <UpdatePeriodically>false</UpdatePeriodically>
+-    <UpdateRequired>false</UpdateRequired>
+-    <MapFileExtensions>true</MapFileExtensions>
+-    <ApplicationRevision>0</ApplicationRevision>
+-    <ApplicationVersion>1.0.0.%2a</ApplicationVersion>
+-    <UseApplicationTrust>false</UseApplicationTrust>
+-    <BootstrapperEnabled>true</BootstrapperEnabled>
+-    <NuGetPackageImportStamp>
+-    </NuGetPackageImportStamp>
+-    <TargetFrameworkProfile />
+-  </PropertyGroup>
+-  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Debug|AnyCPU' ">
+-    <DebugSymbols>true</DebugSymbols>
+-    <DebugType>full</DebugType>
+-    <Optimize>false</Optimize>
+-    <OutputPath>bin\Debug\</OutputPath>
+-    <DefineConstants>DEBUG;TRACE</DefineConstants>
+-    <ErrorReport>prompt</ErrorReport>
+-    <WarningLevel>4</WarningLevel>
+-    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+-    <Prefer32Bit>false</Prefer32Bit>
+-  </PropertyGroup>
+-  <PropertyGroup Condition=" '$(Configuration)|$(Platform)' == 'Release|AnyCPU' ">
+-    <DebugType>pdbonly</DebugType>
+-    <Optimize>true</Optimize>
+-    <OutputPath>bin\Release\</OutputPath>
+-    <DefineConstants>TRACE</DefineConstants>
+-    <ErrorReport>prompt</ErrorReport>
+-    <WarningLevel>4</WarningLevel>
++    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
++    <UseWindowsForms>true</UseWindowsForms>
++    <Platforms>AnyCPU</Platforms>
+     <Prefer32Bit>false</Prefer32Bit>
+-  </PropertyGroup>
+-  <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Debug|x86'">
+-    <DebugSymbols>true</DebugSymbols>
+-    <OutputPath>bin\x86\Debug\</OutputPath>
+-    <DefineConstants>DEBUG;TRACE</DefineConstants>
+-    <DebugType>full</DebugType>
+-    <PlatformTarget>x86</PlatformTarget>
+-    <ErrorReport>prompt</ErrorReport>
+-    <CodeAnalysisIgnoreBuiltInRuleSets>true</CodeAnalysisIgnoreBuiltInRuleSets>
+-    <CodeAnalysisIgnoreBuiltInRules>true</CodeAnalysisIgnoreBuiltInRules>
+-    <Prefer32Bit>false</Prefer32Bit>
+-  </PropertyGroup>
+-  <PropertyGroup Condition="'$(Configuration)|$(Platform)' == 'Release|x86'">
+-    <OutputPath>bin\x86\Release\</OutputPath>
+-    <DefineConstants>TRACE</DefineConstants>
+-    <Optimize>true</Optimize>
++    <LangVersion>latest</LangVersion>
++    <Deterministic>true</Deterministic>
++    <AutoGenerateBindingRedirects>false</AutoGenerateBindingRedirects>
+     <DebugType>pdbonly</DebugType>
+-    <PlatformTarget>x86</PlatformTarget>
+-    <ErrorReport>prompt</ErrorReport>
+-    <CodeAnalysisIgnoreBuiltInRuleSets>false</CodeAnalysisIgnoreBuiltInRuleSets>
+-    <CodeAnalysisIgnoreBuiltInRules>false</CodeAnalysisIgnoreBuiltInRules>
+-    <Prefer32Bit>false</Prefer32Bit>
+-  </PropertyGroup>
+-  <PropertyGroup>
+-    <StartupObject />
+   </PropertyGroup>
++
+   <ItemGroup>
+-    <Reference Include="Costura, Version=3.2.2.0, Culture=neutral, PublicKeyToken=9919ef960d84173d, processorArchitecture=MSIL">
+-      <HintPath>packages\Costura.Fody.3.2.2\lib\net40\Costura.dll</HintPath>
+-    </Reference>
+-    <Reference Include="Cyotek.Windows.Forms.ColorPicker, Version=1.0.0.0, Culture=neutral, PublicKeyToken=58daa28b0b2de221, processorArchitecture=MSIL">
+-      <HintPath>packages\Cyotek.Windows.Forms.ColorPicker.1.7.2\lib\net35\Cyotek.Windows.Forms.ColorPicker.dll</HintPath>
+-    </Reference>
+-    <Reference Include="Newtonsoft.Json, Version=13.0.0.0, Culture=neutral, PublicKeyToken=30ad4fe6b2a6aeed, processorArchitecture=MSIL">
+-      <HintPath>packages\Newtonsoft.Json.13.0.1\lib\net45\Newtonsoft.Json.dll</HintPath>
+-    </Reference>
+-    <Reference Include="System" />
+-    <Reference Include="System.Data" />
+-    <Reference Include="System.Drawing" />
+-    <Reference Include="System.Windows.Forms" />
+-    <Reference Include="System.Xml" />
+-  </ItemGroup>
+-  <ItemGroup>
+-    <Compile Include="FontConverter.cs" />
+-    <Compile Include="FrmLyrics.cs">
+-      <SubType>Form</SubType>
+-    </Compile>
+-    <Compile Include="FrmLyrics.Designer.cs">
+-      <DependentUpon>FrmLyrics.cs</DependentUpon>
+-    </Compile>
+-    <Compile Include="Gdiplus.cs" />
+-    <Compile Include="GdiplusPInvoke.cs" />
+-    <Compile Include="LyricParser.cs" />
+-    <Compile Include="LyricsController.cs" />
+-    <Compile Include="LyricsRenderer.cs" />
+-    <Compile Include="MusicBeeInterface.cs" />
+-    <Compile Include="DesktopLyrics.cs" />
+-    <Compile Include="Properties\AssemblyInfo.cs" />
+-    <Compile Include="FrmSettings.cs">
+-      <SubType>Form</SubType>
+-    </Compile>
+-    <Compile Include="FrmSettings.Designer.cs">
+-      <DependentUpon>FrmSettings.cs</DependentUpon>
+-    </Compile>
+-    <Compile Include="UnmanagedHelper.cs" />
++    <!-- net472 targeting pack without installing the Framework Developer Pack -->
++    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
++    <!-- Costura embeds Newtonsoft.Json + Cyotek into the single plugin DLL -->
++    <PackageReference Include="Fody" Version="6.8.2" PrivateAssets="all" />
++    <PackageReference Include="Costura.Fody" Version="5.7.0" PrivateAssets="all" />
++    <PackageReference Include="Cyotek.Windows.Forms.ColorPicker" Version="1.7.2" />
++    <PackageReference Include="Newtonsoft.Json" Version="13.0.1" />
+   </ItemGroup>
++
+   <ItemGroup>
+-    <None Include="app.config" />
+-  </ItemGroup>
+-  <ItemGroup>
+-    <BootstrapperPackage Include=".NETFramework,Version=v4.0">
+-      <Visible>False</Visible>
+-      <ProductName>Microsoft .NET Framework 4 %28x86 and x64%29</ProductName>
+-      <Install>true</Install>
+-    </BootstrapperPackage>
+-    <BootstrapperPackage Include="Microsoft.Net.Client.3.5">
+-      <Visible>False</Visible>
+-      <ProductName>.NET Framework 3.5 SP1 Client Profile</ProductName>
+-      <Install>false</Install>
+-    </BootstrapperPackage>
+-    <BootstrapperPackage Include="Microsoft.Net.Framework.3.5.SP1">
+-      <Visible>False</Visible>
+-      <ProductName>.NET Framework 3.5 SP1</ProductName>
+-      <Install>false</Install>
+-    </BootstrapperPackage>
+-    <BootstrapperPackage Include="Microsoft.Windows.Installer.3.1">
+-      <Visible>False</Visible>
+-      <ProductName>Windows Installer 3.1</ProductName>
+-      <Install>true</Install>
+-    </BootstrapperPackage>
++    <Reference Include="System.Windows.Forms" />
++    <Reference Include="System.Drawing" />
++    <Reference Include="System.Data" />
++    <Reference Include="System.Xml" />
+   </ItemGroup>
++
+   <ItemGroup>
+-    <EmbeddedResource Include="FrmLyrics.resx">
++    <EmbeddedResource Update="FrmLyrics.resx">
+       <DependentUpon>FrmLyrics.cs</DependentUpon>
+     </EmbeddedResource>
+-    <EmbeddedResource Include="FrmSettings.resx">
++    <EmbeddedResource Update="FrmSettings.resx">
+       <DependentUpon>FrmSettings.cs</DependentUpon>
+-      <SubType>Designer</SubType>
+     </EmbeddedResource>
+   </ItemGroup>
+-  <ItemGroup>
+-    <Folder Include="Resources\" />
+-  </ItemGroup>
+-  <ItemGroup>
+-    <PackageReference Include="Costura.Fody">
+-      <Version>3.2.2</Version>
+-    </PackageReference>
+-    <PackageReference Include="Cyotek.Windows.Forms.ColorPicker">
+-      <Version>1.7.2</Version>
+-    </PackageReference>
+-    <PackageReference Include="MSBuildTasks">
+-      <Version>1.5.0.235</Version>
+-      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+-      <PrivateAssets>all</PrivateAssets>
+-    </PackageReference>
+-    <PackageReference Include="Newtonsoft.Json">
+-      <Version>13.0.1</Version>
+-    </PackageReference>
+-  </ItemGroup>
+-  <Import Project="$(MSBuildToolsPath)\Microsoft.CSharp.targets" />
+-  <Target Name="AfterBuild" Condition="'$(Configuration)'=='Release'">
+-    <ItemGroup>
+-      <ZipFiles Include="pkgtemp\" />
+-    </ItemGroup>
+-    <PropertyGroup>
+-      <MyAssemblies>$(TargetPath)</MyAssemblies>
+-    </PropertyGroup>
+-    <GetAssemblyIdentity AssemblyFiles="$(MyAssemblies)">
+-      <Output TaskParameter="Assemblies" ItemName="MyAssemblyIdentities" />
+-    </GetAssemblyIdentity>
+-    <RemoveDir Directories="@(ZipFiles)" />
+-    <Copy SourceFiles="$(TargetPath)" DestinationFolder="pkgtemp\" />
+-    <Zip ZipFileName="pkg\$(ProjectName)_%(MyAssemblyIdentities.Version).zip" WorkingDirectory="pkg" Files="@(ZipFiles)" Flatten="true" Quiet="true" />
+-    <RemoveDir Directories="@(ZipFiles)" />
+-  </Target>
+-</Project>
+\ No newline at end of file
++
++</Project>
+diff --git a/FrmLyrics.cs b/FrmLyrics.cs
+index b285cc3..23c2fcc 100644
+--- a/FrmLyrics.cs
++++ b/FrmLyrics.cs
+@@ -1,4 +1,5 @@
+-﻿using System;
++using System;
++using System.Drawing;
+ using System.Windows.Forms;
+ using Unmanaged;
+ 
+@@ -7,6 +8,7 @@ namespace MusicBeePlugin
+     public partial class FrmLyrics : Form
+     {
+         private SettingsObj _settings;
++        private System.Windows.Forms.Timer _keepTopTimer;
+         public FrmLyrics(SettingsObj settings)
+         {
+             _settings = settings;
+@@ -35,6 +37,7 @@ namespace MusicBeePlugin
+             TopMost = true;
+ 
+             UnmanagedHelper.SetTopMost(this);
++            StartKeepTopTimer();
+             UpdateFromSettings(_settings);
+ 
+             Move += (o, args) =>
+@@ -97,12 +100,14 @@ namespace MusicBeePlugin
+                 if (bitmap == null)
+                     return;
+ 
++                StopFade();
+                 using (bitmap)
+                 {
+                     if (Width != bitmap.Width) Width = bitmap.Width;
+                     if (Height != bitmap.Height) Height = bitmap.Height;
+ 
+                     GdiplusHelper.SetBitmap(bitmap, 255, Handle, Left, Top, Width, Height);
++                    RememberFrame(bitmap);
+                 }
+             }
+         }
+@@ -116,16 +121,83 @@ namespace MusicBeePlugin
+                 if (bitmap == null)
+                     return;
+ 
++                StopFade();
+                 using (bitmap)
+                 {
+                     if (Width != bitmap.Width) Width = bitmap.Width;
+                     if (Height != bitmap.Height) Height = bitmap.Height;
+ 
+                     GdiplusHelper.SetBitmap(bitmap, 255, Handle, Left, Top, Width, Height);
++                    RememberFrame(bitmap);
+                 }
+             }
+         }
+ 
++        // ---- 自动淡出 ----------------------------------------------------------
++        // 插件按"下一句的时间戳"切换歌词，所以间奏很长、或者最后一句之后没有下一句时，
++        // 同一行会挂很久。这里提供"这一句显示超过 N 秒就自己淡出"的能力，
++        // 由 Plugin 按播放进度判断时机后调 FadeOutLine()（详见 DesktopLyrics.cs）。
++        private Bitmap _lastFrame;
++        private System.Windows.Forms.Timer _fadeTimer;
++        private int _fadeAlpha;
++
++        private void RememberFrame(Bitmap bitmap)
++        {
++            if (_lastFrame != null)
++            {
++                _lastFrame.Dispose();
++                _lastFrame = null;
++            }
++            _lastFrame = (Bitmap) bitmap.Clone();
++        }
++
++        /// <summary>把当前这一帧淡出到全透明（~320 ms），之后的歌词照常以 255 不透明度绘制。</summary>
++        public void FadeOutLine()
++        {
++            if (IsDisposed || !IsHandleCreated || _lastFrame == null)
++            {
++                Clear();
++                return;
++            }
++
++            StopFade();
++            _fadeAlpha = 255;
++            _fadeTimer = new System.Windows.Forms.Timer { Interval = 40 };
++            _fadeTimer.Tick += (o, args) => FadeStep();
++            _fadeTimer.Start();
++        }
++
++        private void FadeStep()
++        {
++            if (IsDisposed || !IsHandleCreated || _lastFrame == null)
++            {
++                StopFade();
++                return;
++            }
++
++            _fadeAlpha -= 34;
++            if (_fadeAlpha <= 0) _fadeAlpha = 0;
++
++            try
++            {
++                GdiplusHelper.SetBitmap(_lastFrame, (byte) _fadeAlpha, Handle, Left, Top, Width, Height);
++            }
++            catch (Exception)
++            {
++                StopFade();
++            }
++
++            if (_fadeAlpha == 0) StopFade();
++        }
++
++        private void StopFade()
++        {
++            if (_fadeTimer == null) return;
++            _fadeTimer.Stop();
++            _fadeTimer.Dispose();
++            _fadeTimer = null;
++        }
++
+         private void FrmLyrics_MouseDown(object sender, MouseEventArgs e)
+         {
+             if (!Visible) return;
+@@ -134,6 +206,80 @@ namespace MusicBeePlugin
+             Unmanaged.Unmanaged.SendMessage(Handle, 0x00A1, new IntPtr(0x0002), null);
+         }
+ 
++        /// <summary>
++        /// 上游插件只在 FrmLyrics_Load 里置顶一次（TopMost + SetWindowPos HWND_TOPMOST）。
++        /// 之后只要有别的窗口被激活，歌词窗口就会被踩回普通 Z 序，而插件里再没有任何代码
++        /// 把它抬回去 —— 这就是"刚启动 MusicBee 时歌词在最上面、切一次窗口就被遮挡"的原因。
++        ///
++        /// 这里每秒复查一次：只有当压在歌词上方的那个窗口"看得见、且与歌词区域有重叠"时，
++        /// 才重申一次置顶。闲置时零调用，也不会去和任务栏、输入法候选框等系统置顶窗口抢位置。
++        /// </summary>
++        private void StartKeepTopTimer()
++        {
++            if (_keepTopTimer != null) return;
++
++            _keepTopTimer = new System.Windows.Forms.Timer { Interval = 1000 };
++            _keepTopTimer.Tick += (o, args) => KeepTopMost();
++            _keepTopTimer.Start();
++
++            // 菜单 View → Desktop Lyrics 关闭歌词时，插件走的是 _frmLyrics.Dispose()。
++            // Form.Dispose() 只触发 Disposed、不触发 FormClosed（已实测），所以两个都挂。
++            Disposed += (o, args) =>
++            {
++                StopKeepTopTimer();
++                StopFade();
++                if (_lastFrame != null)
++                {
++                    _lastFrame.Dispose();
++                    _lastFrame = null;
++                }
++            };
++            FormClosed += (o, args) => StopKeepTopTimer();
++        }
++
++        private void StopKeepTopTimer()
++        {
++            if (_keepTopTimer == null) return;
++            _keepTopTimer.Stop();
++            _keepTopTimer.Dispose();
++            _keepTopTimer = null;
++        }
++
++        private void KeepTopMost()
++        {
++            if (IsDisposed || !IsHandleCreated || !Visible) return;
++            if (!HasVisibleOverlappingWindowAbove()) return;
++
++            UnmanagedHelper.TrySetTopMost(this);
++        }
++
++        /// <summary>
++        /// 沿着 Z 序往上逐层找：只要上方存在"看得见 + 和歌词区域重叠"的窗口，就说明歌词被压住了。
++        /// 不能只看紧邻的那一层 —— 那层往往是输入法/工具栏之类 0x0 的隐藏辅助窗口，
++        /// 否则会永远判成"没人压着"，一次也不会重申置顶。
++        /// </summary>
++        private bool HasVisibleOverlappingWindowAbove()
++        {
++            var h = Handle;
++            for (var i = 0; i < 128; i++)
++            {
++                h = Unmanaged.Unmanaged.GetWindow(h, Unmanaged.Unmanaged.GW_HWNDPREV);
++                if (h == IntPtr.Zero) return false;
++                if (!Unmanaged.Unmanaged.IsWindowVisible(h)) continue;
++                if (OverlapsWith(h)) return true;
++            }
++            return false;
++        }
++
++        private bool OverlapsWith(IntPtr other)
++        {
++            if (!Unmanaged.Unmanaged.GetWindowRect(Handle, out var mine)) return false;
++            if (!Unmanaged.Unmanaged.GetWindowRect(other, out var theirs)) return false;
++
++            return mine.Left < theirs.Right && theirs.Left < mine.Right
++                && mine.Top < theirs.Bottom && theirs.Top < mine.Bottom;
++        }
++
+         protected override CreateParams CreateParams
+         {
+             get
+diff --git a/FrmSettings.Designer.cs b/FrmSettings.Designer.cs
+index 06b4acb..01a5fef 100644
+--- a/FrmSettings.Designer.cs
++++ b/FrmSettings.Designer.cs
+@@ -236,7 +236,7 @@ namespace MusicBeePlugin
+             this.checkBoxAutoHide.Name = "checkBoxAutoHide";
+             this.checkBoxAutoHide.Size = new System.Drawing.Size(250, 22);
+             this.checkBoxAutoHide.TabIndex = 9;
+-            this.checkBoxAutoHide.Text = "Hide lyrics when stopped";
++            this.checkBoxAutoHide.Text = "Hide lyrics when paused or stopped";
+             this.checkBoxAutoHide.UseVisualStyleBackColor = true;
+             this.checkBoxAutoHide.CheckedChanged += new System.EventHandler(this.checkBoxAutoHide_CheckedChanged);
+             // 
+diff --git a/FrmSettings.cs b/FrmSettings.cs
+index 238cc65..5367926 100644
+--- a/FrmSettings.cs
++++ b/FrmSettings.cs
+@@ -44,6 +44,94 @@ namespace MusicBeePlugin
+             {
+                 // ignored
+             }
++
++            BuildAutoClearRow();
++        }
++
++        private NumericUpDown numAutoClear;
++
++        /// <summary>
++        /// 运行时追加"这一句显示超过 N 秒就淡出"的设置行（0 = 关闭）。
++        /// 必须加进 tableLayout 里（而不是直接挂到窗体上）：窗体所有控件都在那张布局表里，
++        /// 直接挂窗体会被布局表盖住，而且不会跟随 DPI 缩放。
++        /// </summary>
++        private void BuildAutoClearRow()
++        {
++            if (numAutoClear != null) return;
++
++            var row = new FlowLayoutPanel
++            {
++                AutoSize = true,
++                AutoSizeMode = AutoSizeMode.GrowAndShrink,
++                FlowDirection = FlowDirection.LeftToRight,
++                WrapContents = false,
++                Margin = new Padding(5, 4, 5, 0)
++            };
++
++            var label = new Label
++            {
++                Text = "Fade out a line after",
++                AutoSize = true,
++                Margin = new Padding(0, 6, 6, 0)
++            };
++
++            numAutoClear = new NumericUpDown
++            {
++                Minimum = 0,
++                Maximum = 3600,
++                Width = 64,
++                Margin = new Padding(0, 3, 6, 0),
++                Value = Math.Max(0, Math.Min(3600, _settings.AutoClearSeconds))
++            };
++            numAutoClear.ValueChanged += (o, e) =>
++            {
++                _settings.AutoClearSeconds = (int) numAutoClear.Value;
++                SettingsChanged?.Invoke(this, _settings);
++            };
++
++            var suffix = new Label
++            {
++                Text = "seconds  (0 = never)",
++                AutoSize = true,
++                Margin = new Padding(0, 6, 0, 0)
++            };
++
++            row.Controls.Add(label);
++            row.Controls.Add(numAutoClear);
++            row.Controls.Add(suffix);
++
++            // 这张布局表在 Designer 里是 InitializeComponent 的局部变量，只能运行时找出来
++            var table = FindTableLayout(this);
++            if (table != null)
++            {
++                table.RowCount += 1;
++                table.RowStyles.Add(new RowStyle(SizeType.AutoSize));
++                table.Controls.Add(row, 0, table.RowCount - 1);
++                table.SetColumnSpan(row, 2);
++
++                // 窗体是固定大小，多出来的一行需要额外高度
++                table.PerformLayout();
++                var preferred = table.PreferredSize;
++                if (preferred.Height > ClientSize.Height)
++                    ClientSize = new Size(Math.Max(ClientSize.Width, preferred.Width), preferred.Height);
++            }
++            else
++            {
++                Controls.Add(row);
++                row.BringToFront();
++            }
++        }
++
++        private static TableLayoutPanel FindTableLayout(Control parent)
++        {
++            foreach (Control child in parent.Controls)
++            {
++                var table = child as TableLayoutPanel;
++                if (table != null) return table;
++                var nested = FindTableLayout(child);
++                if (nested != null) return nested;
++            }
++            return null;
+         }
+ 
+         private void btnFont_Click(object sender, EventArgs e)
+@@ -90,28 +178,28 @@ namespace MusicBeePlugin
+             SettingsChanged?.Invoke(this, _settings);
+         }
+ 
+-        private void barBackgroundOpacity_Scroll(object sender, EventArgs e)
+-        {
+-            _settings.BackgroundOpacity = barBackgroundOpacity.Value;
+-            SettingsChanged?.Invoke(this, _settings);
++        private void barBackgroundOpacity_Scroll(object sender, EventArgs e)
++        {
++            _settings.BackgroundOpacity = barBackgroundOpacity.Value;
++            SettingsChanged?.Invoke(this, _settings);
+         }
+ 
+-        private void comboBoxGradientType_SelectedIndexChanged(object sender, EventArgs e)
+-        {
+-            _settings.GradientType = comboBoxGradientType.SelectedIndex;
+-            SettingsChanged?.Invoke(this, _settings);
++        private void comboBoxGradientType_SelectedIndexChanged(object sender, EventArgs e)
++        {
++            _settings.GradientType = comboBoxGradientType.SelectedIndex;
++            SettingsChanged?.Invoke(this, _settings);
+         }
+ 
+-        private void comboBoxAlignment_SelectedIndexChanged(object sender, EventArgs e)
+-        {
+-            _settings.AlignmentType = comboBoxAlignment.SelectedIndex;
+-            SettingsChanged?.Invoke(this, _settings);
++        private void comboBoxAlignment_SelectedIndexChanged(object sender, EventArgs e)
++        {
++            _settings.AlignmentType = comboBoxAlignment.SelectedIndex;
++            SettingsChanged?.Invoke(this, _settings);
+         }
+ 
+-        private void checkBoxHideWhenUnavailable_CheckedChanged(object sender, EventArgs e)
+-        {
+-            _settings.HideWhenUnavailable = checkBoxHideWhenUnavailable.Checked;
+-            SettingsChanged?.Invoke(this, _settings);
++        private void checkBoxHideWhenUnavailable_CheckedChanged(object sender, EventArgs e)
++        {
++            _settings.HideWhenUnavailable = checkBoxHideWhenUnavailable.Checked;
++            SettingsChanged?.Invoke(this, _settings);
+         }
+ 
+         private void Settings_FormClosed(object sender, FormClosedEventArgs e)
+@@ -126,6 +214,7 @@ namespace MusicBeePlugin
+             _settings.PreserveSlash = checkBoxPreserveSlash.Checked;
+             _settings.AutoHide = checkBoxAutoHide.Checked;
+             _settings.HideWhenUnavailable = checkBoxHideWhenUnavailable.Checked;
++            if (numAutoClear != null) _settings.AutoClearSeconds = (int) numAutoClear.Value;
+         }
+     }
+ 
+@@ -138,10 +227,16 @@ namespace MusicBeePlugin
+         public int AlignmentType;
+         public int BackgroundOpacity;
+         public bool PreserveSlash;
++        /// <summary>勾选后，暂停或停止播放时隐藏桌面歌词，恢复播放时重新显示。</summary>
+         public bool AutoHide;
+         public bool NextLineWhenNoTranslation;
+         public bool HideOnStartup;
+         public bool HideWhenUnavailable;
++        /// <summary>
++        /// 当前这一句显示超过这么多秒（按播放进度计）就自动淡出；0 = 关闭。
++        /// 字段初始值即默认值：老配置文件里没有这个键时，反序列化会保留 10。
++        /// </summary>
++        public int AutoClearSeconds = 10;
+         public int PosY = -1;
+         public int PosX = -1;
+         [JsonConverter(typeof(FontConverter))]
+diff --git a/LyricsController.cs b/LyricsController.cs
+index 7c64eb1..7136405 100644
+--- a/LyricsController.cs
++++ b/LyricsController.cs
+@@ -1,4 +1,4 @@
+-﻿namespace MusicBeePlugin
++namespace MusicBeePlugin
+ {
+     public class LyricsController
+     {
+@@ -39,8 +39,7 @@
+                     _interface.NowPlaying_GetFileTag(Plugin.MetaDataType.TrackTitle) + " - " +
+                     _interface.NowPlaying_GetFileTag(Plugin.MetaDataType.Artist), null);
+                 return null;
+-            }
+-                
++            }                
+             var time = _interface.Player_GetPosition();
+             var nTime = time + _lyrics.Offset;
+             var entries = _lyrics.Entries;
+@@ -65,8 +64,8 @@
+             }
+ 
+             if (_lyrics.HasTranslation || nextEntry == null || !NextLineWhenNoTranslation)
+-                return new LyricView(currentEntry.LyricLine1, currentEntry.LyricLine2);
+-            return new LyricView(currentEntry.LyricLine1, nextEntry.LyricLine1);
++                return new LyricView(currentEntry.LyricLine1, currentEntry.LyricLine2, currentEntry.TimeMs);
++            return new LyricView(currentEntry.LyricLine1, nextEntry.LyricLine1, currentEntry.TimeMs);
+         }
+ 
+         public class LyricView
+@@ -74,11 +73,14 @@
+             // C# version < 8.0, can't use nullable reference feature....
+             public string LyricLine1 { get; set; } // Nullable
+             public string LyricLine2 { get; set; } // Nullable
++            /// <summary>当前这一句自己的时间戳（ms）。用来区分"同一句唱了两遍"与"还是那一句"。</summary>
++            public double TimeMs { get; set; }
+ 
+-            public LyricView(string lyricLine1, string lyricLine2)
++            public LyricView(string lyricLine1, string lyricLine2, double timeMs = 0)
+             {
+                 LyricLine1 = lyricLine1;
+                 LyricLine2 = lyricLine2;
++                TimeMs = timeMs;
+             }
+ 
+             public override string ToString()
+diff --git a/Properties/AssemblyInfo.cs b/Properties/AssemblyInfo.cs
+index b0ff0ae..3e894ca 100644
+--- a/Properties/AssemblyInfo.cs
++++ b/Properties/AssemblyInfo.cs
+@@ -32,5 +32,5 @@ using System.Runtime.InteropServices;
+ // You can specify all the values or you can default the Build and Revision Numbers 
+ // by using the '*' as shown below:
+ // [assembly: AssemblyVersion("1.0.*")]
+-[assembly: AssemblyVersion("1.10.1.0")]
+-[assembly: AssemblyFileVersion("1.10.1.0")]
++[assembly: AssemblyVersion("1.13.0.0")]
++[assembly: AssemblyFileVersion("1.13.0.0")]
+diff --git a/UnmanagedHelper.cs b/UnmanagedHelper.cs
+index 3806b37..67eee4d 100644
+--- a/UnmanagedHelper.cs
++++ b/UnmanagedHelper.cs
+@@ -1,4 +1,4 @@
+-﻿using System;
++using System;
+ using System.Runtime.InteropServices;
+ using System.Runtime.Serialization;
+ using System.Text;
+@@ -15,10 +15,32 @@ namespace Unmanaged
+                 Unmanaged.SetWindowPosFlags.IgnoreMove | Unmanaged.SetWindowPosFlags.IgnoreResize))
+                 throw new UnmanagedException($"Failed executing SetWindowPos, last error {Marshal.GetLastWin32Error()}");
+         }
++
++        /// <summary>
++        /// 不抛异常的置顶（供每秒一次的"保持置顶"定时器调用）。
++        /// 定时器里窗口可能已经被销毁/隐藏，异常会直接掀掉 UI 线程，所以这里必须静默失败。
++        /// </summary>
++        public static bool TrySetTopMost(Form form)
++        {
++            if (form == null || form.IsDisposed || !form.IsHandleCreated)
++                return false;
++
++            // SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER
++            // 只调整 Z 序：不移动、不缩放、不抢焦点、不动 owner 关系。
++            // 因此每秒调用一次也不会干扰 UpdateLayeredWindow 画上去的歌词位图。
++            return Unmanaged.SetWindowPos(form.Handle, new IntPtr(-1), 0, 0, 0, 0,
++                Unmanaged.SetWindowPosFlags.IgnoreMove
++                | Unmanaged.SetWindowPosFlags.IgnoreResize
++                | Unmanaged.SetWindowPosFlags.DoNotActivate
++                | Unmanaged.SetWindowPosFlags.DoNotChangeOwnerZOrder);
++        }
+     }
+ 
+     public static class Unmanaged
+     {
++        /// <summary>GW_HWNDPREV：取 Z 序中位于指定窗口"上方"的窗口。</summary>
++        public const uint GW_HWNDPREV = 3;
++
+         [DllImport("user32.dll")]
+         public static extern bool ReleaseCapture();
+ 
+@@ -28,6 +50,15 @@ namespace Unmanaged
+         [DllImport("user32.dll", SetLastError=true)]
+         public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, SetWindowPosFlags uFlags);
+ 
++        [DllImport("user32.dll", SetLastError = true)]
++        public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
++
++        [DllImport("user32.dll")]
++        public static extern bool IsWindowVisible(IntPtr hWnd);
++
++        [DllImport("user32.dll", SetLastError = true)]
++        public static extern bool GetWindowRect(IntPtr hWnd, out WindowRect lpRect);
++
+         [DllImport("user32.dll")]
+         internal static extern bool GetClientRect(IntPtr hwnd, ref RECT lpRect);
+ 
+@@ -52,6 +83,15 @@ namespace Unmanaged
+         }
+     }
+ 
++    [StructLayout(LayoutKind.Sequential)]
++    public struct WindowRect
++    {
++        public int Left;
++        public int Top;
++        public int Right;
++        public int Bottom;
++    }
++
+     [StructLayout(LayoutKind.Sequential)]
+     public struct RECT
+     {

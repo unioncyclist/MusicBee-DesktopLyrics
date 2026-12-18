@@ -1,4 +1,4 @@
-﻿namespace MusicBeePlugin
+namespace MusicBeePlugin
 {
     public class LyricsController
     {
@@ -39,8 +39,7 @@
                     _interface.NowPlaying_GetFileTag(Plugin.MetaDataType.TrackTitle) + " - " +
                     _interface.NowPlaying_GetFileTag(Plugin.MetaDataType.Artist), null);
                 return null;
-            }
-                
+            }                
             var time = _interface.Player_GetPosition();
             var nTime = time + _lyrics.Offset;
             var entries = _lyrics.Entries;
@@ -65,8 +64,8 @@
             }
 
             if (_lyrics.HasTranslation || nextEntry == null || !NextLineWhenNoTranslation)
-                return new LyricView(currentEntry.LyricLine1, currentEntry.LyricLine2);
-            return new LyricView(currentEntry.LyricLine1, nextEntry.LyricLine1);
+                return new LyricView(currentEntry.LyricLine1, currentEntry.LyricLine2, currentEntry.TimeMs);
+            return new LyricView(currentEntry.LyricLine1, nextEntry.LyricLine1, currentEntry.TimeMs);
         }
 
         public class LyricView
@@ -74,11 +73,14 @@
             // C# version < 8.0, can't use nullable reference feature....
             public string LyricLine1 { get; set; } // Nullable
             public string LyricLine2 { get; set; } // Nullable
+            /// <summary>当前这一句自己的时间戳（ms）。用来区分"同一句唱了两遍"与"还是那一句"。</summary>
+            public double TimeMs { get; set; }
 
-            public LyricView(string lyricLine1, string lyricLine2)
+            public LyricView(string lyricLine1, string lyricLine2, double timeMs = 0)
             {
                 LyricLine1 = lyricLine1;
                 LyricLine2 = lyricLine2;
+                TimeMs = timeMs;
             }
 
             public override string ToString()

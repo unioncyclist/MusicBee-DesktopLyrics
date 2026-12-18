@@ -236,7 +236,7 @@ namespace MusicBeePlugin
             this.checkBoxAutoHide.Name = "checkBoxAutoHide";
             this.checkBoxAutoHide.Size = new System.Drawing.Size(250, 22);
             this.checkBoxAutoHide.TabIndex = 9;
-            this.checkBoxAutoHide.Text = "Hide lyrics when stopped";
+            this.checkBoxAutoHide.Text = "Hide lyrics when paused or stopped";
             this.checkBoxAutoHide.UseVisualStyleBackColor = true;
             this.checkBoxAutoHide.CheckedChanged += new System.EventHandler(this.checkBoxAutoHide_CheckedChanged);
             // 

@@ -329,3 +329,7 @@ ASALocalRun/
 
 # MFractors (Xamarin productivity tool) working folder 
 .mfractor/
+
+# Local verification outputs (tests/ contains source only)
+tests/*.exe
+tests/*.png
